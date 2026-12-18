@@ -4,7 +4,7 @@
 
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { sendRegistrationNotification } from '../src/services/notify.js'
+import { sendRegistrationNotification, resetNotifyState, getNotifyState } from '../src/services/notify.js'
 
 const mockService = {
   name: 'Test API',
@@ -19,14 +19,20 @@ const mockService = {
 describe('sendRegistrationNotification', () => {
   const originalKey = process.env.RESEND_API_KEY
   const originalEmail = process.env.NOTIFY_EMAIL
+  const originalEnabled = process.env.NOTIFY_REGISTRATIONS_ENABLED
+  const originalCooldown = process.env.NOTIFY_DOMAIN_COOLDOWN_MS
   let originalFetch
 
   beforeEach(() => {
     originalFetch = global.fetch
+    resetNotifyState()
+    delete process.env.NOTIFY_REGISTRATIONS_ENABLED
+    delete process.env.NOTIFY_DOMAIN_COOLDOWN_MS
   })
 
   afterEach(() => {
     global.fetch = originalFetch
+    resetNotifyState()
     if (originalKey !== undefined) {
       process.env.RESEND_API_KEY = originalKey
     } else {
@@ -36,6 +42,16 @@ describe('sendRegistrationNotification', () => {
       process.env.NOTIFY_EMAIL = originalEmail
     } else {
       delete process.env.NOTIFY_EMAIL
+    }
+    if (originalEnabled !== undefined) {
+      process.env.NOTIFY_REGISTRATIONS_ENABLED = originalEnabled
+    } else {
+      delete process.env.NOTIFY_REGISTRATIONS_ENABLED
+    }
+    if (originalCooldown !== undefined) {
+      process.env.NOTIFY_DOMAIN_COOLDOWN_MS = originalCooldown
+    } else {
+      delete process.env.NOTIFY_DOMAIN_COOLDOWN_MS
     }
   })
 
@@ -96,5 +112,83 @@ describe('sendRegistrationNotification', () => {
     })
     assert.ok(!capturedBody.html.includes('<script>'))
     assert.ok(capturedBody.html.includes('&lt;script&gt;'))
+  })
+
+  it('skips sending when NOTIFY_REGISTRATIONS_ENABLED is false', async () => {
+    process.env.RESEND_API_KEY = 'test-key-123'
+    process.env.NOTIFY_REGISTRATIONS_ENABLED = 'false'
+    let calls = 0
+    global.fetch = async () => { calls++; return { ok: true } }
+    await sendRegistrationNotification(mockService)
+    assert.equal(calls, 0)
+  })
+
+  it('deduplicates burst registrations for the same domain within cooldown window', async () => {
+    process.env.RESEND_API_KEY = 'test-key-123'
+    let calls = 0
+    let fakeNow = 1_000_000
+    global.fetch = async () => { calls++; return { ok: true } }
+
+    await sendRegistrationNotification(mockService, { now: () => fakeNow })
+    await sendRegistrationNotification({ ...mockService, url: 'https://api.test.com/other' }, { now: () => fakeNow + 1000 })
+    assert.equal(calls, 1, 'second endpoint on same domain within cooldown should be skipped')
+
+    // Different domain still sends
+    await sendRegistrationNotification({ ...mockService, url: 'https://other.test.com/a' }, { now: () => fakeNow + 2000 })
+    assert.equal(calls, 2)
+
+    // Same domain after 1h cooldown sends again
+    await sendRegistrationNotification(mockService, { now: () => fakeNow + 3600_001 })
+    assert.equal(calls, 3)
+  })
+
+  it('enters 6h cooldown on Resend 429 monthly_quota_exceeded and skips subsequent calls', async () => {
+    process.env.RESEND_API_KEY = 'test-key-123'
+    process.env.NOTIFY_DOMAIN_COOLDOWN_MS = '0'
+    let calls = 0
+    let fakeNow = 10_000_000
+    global.fetch = async () => {
+      calls++
+      return {
+        ok: false,
+        status: 429,
+        text: async () => '{"statusCode":429,"name":"monthly_quota_exceeded","message":"Monthly quota exceeded"}',
+      }
+    }
+
+    await sendRegistrationNotification(mockService, { now: () => fakeNow })
+    assert.equal(calls, 1)
+    assert.equal(getNotifyState().quotaBlockedUntil, fakeNow + 6 * 60 * 60 * 1000)
+
+    // Subsequent calls during cooldown do not hit fetch
+    await sendRegistrationNotification({ ...mockService, url: 'https://b.test.com/x' }, { now: () => fakeNow + 60_000 })
+    assert.equal(calls, 1)
+
+    // After 6h cooldown expires, resumes
+    global.fetch = async () => { calls++; return { ok: true } }
+    await sendRegistrationNotification({ ...mockService, url: 'https://c.test.com/x' }, { now: () => fakeNow + 6 * 60 * 60 * 1000 + 1 })
+    assert.equal(calls, 2)
+  })
+
+  it('enters 1h cooldown on non-monthly Resend 429', async () => {
+    process.env.RESEND_API_KEY = 'test-key-123'
+    process.env.NOTIFY_DOMAIN_COOLDOWN_MS = '0'
+    let calls = 0
+    let fakeNow = 20_000_000
+    global.fetch = async () => {
+      calls++
+      return {
+        ok: false,
+        status: 429,
+        text: async () => '{"statusCode":429,"name":"daily_quota_exceeded"}',
+      }
+    }
+
+    await sendRegistrationNotification(mockService, { now: () => fakeNow })
+    assert.equal(calls, 1)
+    assert.equal(getNotifyState().quotaBlockedUntil, fakeNow + 60 * 60 * 1000)
+
+    await sendRegistrationNotification(mockService, { now: () => fakeNow + 30 * 60 * 1000 })
+    assert.equal(calls, 1)
   })
 })
