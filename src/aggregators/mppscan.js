@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import db from '../db.js'
+import db, { deleteVecEmbedding } from '../db.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
@@ -93,6 +93,7 @@ const sweepStale = () => stmt('mppscanSweep', `
    WHERE source = 'mppscan'
      AND (provider_deleted = 0 OR provider_deleted IS NULL)
      AND url NOT IN (SELECT url FROM mppscan_seen_urls)
+  RETURNING id
 `)
 const dropSeenTable = () => stmt('mppscanDropSeen', 'DROP TABLE IF EXISTS mppscan_seen_urls')
 
@@ -150,7 +151,7 @@ export async function pollMppscan() {
       if (existing) updatedCount++
       else {
         newCount++
-        if (row && row.registered_at === row.updated_at) {
+        if (row && (row.registered_at === row.updated_at || row.approval_reason === 'mppscan-relisted')) {
           setImmediate(() => generateEmbedding(row.id).catch(() => {}))
         }
       }
@@ -183,9 +184,10 @@ export async function pollMppscan() {
       }
     })()
 
-    const result = sweepStale().run()
-    swept = result.changes
+    const sweptRows = sweepStale().all()
+    swept = sweptRows.length
     if (swept > 0) {
+      for (const r of sweptRows) deleteVecEmbedding(r.id)
       console.log(`[mppscan] Swept ${swept} stale rows`)
     }
 

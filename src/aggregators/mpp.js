@@ -1,4 +1,4 @@
-import db from '../db.js'
+import db, { deleteVecEmbedding } from '../db.js'
 import { normalizeMppEndpoint } from './mpp-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
@@ -52,6 +52,7 @@ const sweepStale = () => stmt('mppSweep', `
    WHERE source = 'mpp'
      AND (provider_deleted = 0 OR provider_deleted IS NULL)
      AND url NOT IN (SELECT url FROM mpp_seen_urls)
+  RETURNING id
 `)
 const dropSeenTable = () => stmt('mppDropSeen', 'DROP TABLE IF EXISTS mpp_seen_urls')
 
@@ -105,7 +106,7 @@ export async function pollMPP() {
       if (existing) updatedCount++
       else {
         newCount++
-        if (row && row.registered_at === row.updated_at) {
+        if (row && (row.registered_at === row.updated_at || row.approval_reason === 'mpp-relisted')) {
           setImmediate(() => generateEmbedding(row.id).catch(() => {}))
         }
       }
@@ -138,9 +139,10 @@ export async function pollMPP() {
       }
     })()
 
-    const result = sweepStale().run()
-    swept = result.changes
+    const sweptRows = sweepStale().all()
+    swept = sweptRows.length
     if (swept > 0) {
+      for (const r of sweptRows) deleteVecEmbedding(r.id)
       console.log(`[mpp] Swept ${swept} stale rows`)
     }
 

@@ -75,7 +75,7 @@ const upsert = () => stmt('upsert', `
 
 // Bug A fix: exclude soft-deleted rows so stats reflect reality.
 const findExisting = () => stmt('findExisting',
-  'SELECT id FROM services WHERE url = ? AND protocol = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)'
+  'SELECT id, status FROM services WHERE url = ? AND protocol = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)'
 )
 
 const getSyncState = () => stmt('getSyncState', 'SELECT value FROM sync_state WHERE key = ?')
@@ -189,9 +189,13 @@ export async function pollBazaar() {
 
         if (existing) {
           updatedCount++
+          // Re-embed if Bazaar just un-retired a row whose vector was pruned on retirement
+          if (existing.status === 'retired' && row) {
+            setImmediate(() => generateEmbedding(row.id).catch(() => {}))
+          }
         } else {
           newCount++
-          if (row && row.registered_at === row.updated_at) {
+          if (row && (row.registered_at === row.updated_at || row.approval_reason === 'bazaar-relisted')) {
             setImmediate(() => generateEmbedding(row.id).catch(() => {}))
           }
         }
@@ -225,7 +229,7 @@ export async function pollBazaar() {
     setSyncState().run('bazaar_offset', '0')
     setSyncState().run('bazaar_last_full_pass', new Date().toISOString())
     const pass = completePass(db, total)
-    console.log(`[bazaar] Completed full catalog pass ${pass.passId}: upstream_total=${pass.upstreamTotal} seen=${pass.seen} complete=${pass.complete} marked_missing=${pass.markedMissing} retired=${pass.retired}, resetting offset to 0`)
+    console.log(`[bazaar] Completed full catalog pass ${pass.passId}: upstream_total=${pass.upstreamTotal} seen=${pass.seen} complete=${pass.complete} marked_missing=${pass.markedMissing} retired=${pass.retired}${pass.vecDeleted ? ` vec_deleted=${pass.vecDeleted}` : ''}, resetting offset to 0`)
   }
 
   const totalProcessed = newCount + updatedCount + errorCount

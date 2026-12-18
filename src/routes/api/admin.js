@@ -102,6 +102,7 @@ router.post('/admin/reject/:id', (req, res) => {
   if (result.changes === 0) {
     return res.status(404).json({ error: 'No pending service with that ID' })
   }
+  deleteVecEmbedding(req.params.id)
   res.json({ message: 'Service rejected', id: req.params.id })
 })
 
@@ -115,6 +116,7 @@ router.post('/admin/services/:id/restore', (req, res) => {
     "UPDATE services SET provider_deleted = 0, deleted_at = NULL, updated_at = datetime('now') WHERE id = ?"
   ).run(req.params.id)
   unsuppressBazaarUrl(service.url)
+  setImmediate(() => generateEmbedding(req.params.id).catch(() => {}))
   console.log(`[admin/restore] RESTORED: service=${req.params.id} name=${service.name}`)
   res.json({ restored: true, id: req.params.id, name: service.name })
 })
