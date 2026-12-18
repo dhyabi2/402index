@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
-import db, { suppressBazaarUrl } from '../db.js'
+import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 
 const TOKEN_BYTES = 32
@@ -625,6 +625,7 @@ export function deleteService(serviceId, { domain, verification_token }) {
   db.prepare(
     "UPDATE services SET provider_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
   ).run(serviceId)
+  deleteVecEmbedding(serviceId)
   if (service.protocol === 'x402') {
     suppressBazaarUrl(service.url, 'provider-deleted')
   }
@@ -699,6 +700,7 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
       db.prepare(
         "UPDATE services SET provider_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
       ).run(id)
+      deleteVecEmbedding(id)
       if (service.protocol === 'x402') {
         suppressBazaarUrl(service.url, 'provider-deleted')
       }
