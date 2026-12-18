@@ -4,11 +4,30 @@
  * protocol detection, and optional POST fallback.
  */
 
+import net from 'node:net'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 import { detectProtocol } from './detect-protocol.js'
 
 const PROBE_TIMEOUT_MS = 8000
 const MAX_BODY_SIZE = 65536
+
+// Node defaults autoSelectFamilyAttemptTimeout (Happy Eyeballs) to 250ms.
+// From EU West (no IPv6 egress -> immediate ENETUNREACH), dual-stack origins in
+// high-RTT regions (e.g. Australia ~260-300ms TCP RTT) have IPv4 aborted at 250ms
+// before falling over to unreachable IPv6 and throwing "fetch failed".
+export const DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS = 2000
+
+export function configureAutoSelectFamilyTimeout(
+  ms = parseInt(process.env.PROBE_AUTO_SELECT_FAMILY_TIMEOUT_MS, 10) || DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS
+) {
+  if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function' && Number.isFinite(ms) && ms > 0) {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(ms)
+    return ms
+  }
+  return null
+}
+
+configureAutoSelectFamilyTimeout()
 
 /**
  * @param {string} url

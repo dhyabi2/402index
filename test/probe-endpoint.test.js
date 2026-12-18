@@ -641,3 +641,31 @@ describe('probeEndpoint — POST fallback', () => {
     assert.equal(result.postFallback.detection[0].protocol, 'L402')
   })
 })
+
+describe('configureAutoSelectFamilyTimeout', () => {
+  it('raises default autoSelectFamilyAttemptTimeout above Node 250ms default on import', async () => {
+    const net = await import('node:net')
+    const mod = await import('../src/services/probe-endpoint.js')
+    if (typeof net.default.getDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+      assert.ok(
+        net.default.getDefaultAutoSelectFamilyAttemptTimeout() >= mod.DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS,
+        'expected Happy Eyeballs timeout >= 2000ms'
+      )
+    }
+  })
+
+  it('sets custom positive timeout and ignores non-positive values', async () => {
+    const net = await import('node:net')
+    const mod = await import('../src/services/probe-endpoint.js')
+    try {
+      assert.equal(mod.configureAutoSelectFamilyTimeout(1500), 1500)
+      if (typeof net.default.getDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+        assert.equal(net.default.getDefaultAutoSelectFamilyAttemptTimeout(), 1500)
+      }
+      assert.equal(mod.configureAutoSelectFamilyTimeout(0), null)
+      assert.equal(mod.configureAutoSelectFamilyTimeout(-100), null)
+    } finally {
+      mod.configureAutoSelectFamilyTimeout(mod.DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS)
+    }
+  })
+})
