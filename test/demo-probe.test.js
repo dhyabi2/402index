@@ -247,6 +247,7 @@ describe('health checker service filter (regression guard)', () => {
         protocol TEXT NOT NULL DEFAULT 'L402',
         http_method TEXT DEFAULT 'GET',
         probe_body TEXT,
+        input_schema TEXT,
         latency_p50_ms INTEGER,
         consecutive_failures INTEGER DEFAULT 0,
         consecutive_latency_spikes INTEGER DEFAULT 0,

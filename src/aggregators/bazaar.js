@@ -1,8 +1,9 @@
-import db from '../db.js'
+import db, { isBazaarUrlSuppressed } from '../db.js'
 import { normalizeItem } from './bazaar-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { completePass, currentPassId } from './bazaar-presence.js'
+import { writeChunk } from '../util/batch-writes.js'
 
 const BAZAAR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources'
 const PAGE_SIZE = 100
@@ -24,19 +25,40 @@ function stmt(key, sql) {
 // Bug A fix: removed WHERE guard so re-listed soft-deleted services are reactivated.
 // Added provider_deleted = 0 and conditional approval_reason to SET clause.
 const upsert = () => stmt('upsert', `
-  INSERT INTO services (id, name, description, url, protocol, price_usd, payment_asset, payment_network, category, input_schema, output_schema, provider, source, source_id, http_method, hostname, bazaar_seen_pass)
-  VALUES (@id, @name, @description, @url, 'x402', @price_usd, @payment_asset, @payment_network, @category, @input_schema, @output_schema, @provider, 'bazaar', @source_id, COALESCE(@http_method, 'GET'), @hostname, @bazaar_seen_pass)
+  INSERT INTO services (id, name, description, url, protocol, price_usd, payment_asset, payment_network, category, input_schema, output_schema, provider, source, source_id, http_method, hostname, bazaar_seen_pass, domain_verified)
+  VALUES (
+    @id, @name, @description, @url, 'x402', @price_usd, @payment_asset, @payment_network, @category, @input_schema, @output_schema, @provider, 'bazaar', @source_id, COALESCE(@http_method, 'GET'), @hostname, @bazaar_seen_pass,
+    CASE WHEN EXISTS (SELECT 1 FROM domain_claims WHERE domain = @hostname AND status = 'verified') THEN 1 ELSE 0 END
+  )
   ON CONFLICT(url, protocol) DO UPDATE SET
+    domain_verified = CASE
+      WHEN services.domain_verified = 1
+        OR EXISTS (SELECT 1 FROM domain_claims WHERE domain = COALESCE(excluded.hostname, services.hostname) AND status = 'verified')
+      THEN 1
+      ELSE 0
+    END,
     name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
     description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE excluded.description END,
-    price_usd = excluded.price_usd,
-    payment_asset = excluded.payment_asset,
-    payment_network = excluded.payment_network,
+    price_usd = CASE
+      WHEN services.domain_verified = 1 AND services.price_usd IS NOT NULL THEN services.price_usd
+      ELSE COALESCE(excluded.price_usd, services.price_usd)
+    END,
+    payment_asset = CASE
+      WHEN services.domain_verified = 1 AND services.payment_asset IS NOT NULL THEN services.payment_asset
+      ELSE COALESCE(excluded.payment_asset, services.payment_asset)
+    END,
+    payment_network = CASE
+      WHEN services.domain_verified = 1 AND services.payment_network IS NOT NULL THEN services.payment_network
+      ELSE COALESCE(excluded.payment_network, services.payment_network)
+    END,
     category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE excluded.category END,
     input_schema = excluded.input_schema,
     output_schema = excluded.output_schema,
-    -- A declared method wins; an undeclared one leaves the stored method alone (#353).
-    http_method = COALESCE(@http_method, services.http_method),
+    -- Verified owners control http_method; otherwise a declared method wins (#353).
+    http_method = CASE
+      WHEN services.domain_verified = 1 AND services.http_method IS NOT NULL THEN services.http_method
+      ELSE COALESCE(@http_method, services.http_method)
+    END,
     provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
     source_id = excluded.source_id,
     hostname = COALESCE(excluded.hostname, services.hostname),
@@ -53,7 +75,7 @@ const upsert = () => stmt('upsert', `
 
 // Bug A fix: exclude soft-deleted rows so stats reflect reality.
 const findExisting = () => stmt('findExisting',
-  'SELECT id FROM services WHERE url = ? AND protocol = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)'
+  'SELECT id, status FROM services WHERE url = ? AND protocol = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)'
 )
 
 const getSyncState = () => stmt('getSyncState', 'SELECT value FROM sync_state WHERE key = ?')
@@ -88,6 +110,7 @@ export async function pollBazaar() {
   const passId = currentPassId(db)
   let newCount = 0
   let updatedCount = 0
+  let suppressedCount = 0
   let errorCount = 0
   let normalizedCount = 0
 
@@ -137,13 +160,22 @@ export async function pollBazaar() {
     let pageNormalizedCount = 0
     let pageErrorCount = 0
 
-    for (const item of items) {
+    // One transaction per page: ~100 upserts are one commit instead of ~100 fsyncs (11-15s
+    // event-loop blocks on 2026-12-01). Per-item errors are still caught and skipped inside
+    // the loop; see src/util/batch-writes.js.
+    writeChunk(db, items, (item) => {
       try {
         const normalized = normalizeItem(item)
 
         // Skip dupes within this poll
-        if (seen.has(normalized.url)) continue
+        if (seen.has(normalized.url)) return
         seen.add(normalized.url)
+
+        // Skip URLs suppressed by admin delete or verified-provider delete
+        if (isBazaarUrlSuppressed(normalized.url)) {
+          suppressedCount++
+          return
+        }
 
         normalized.hostname = extractHostname(normalized.url)
         normalized.bazaar_seen_pass = passId
@@ -157,9 +189,13 @@ export async function pollBazaar() {
 
         if (existing) {
           updatedCount++
+          // Re-embed if Bazaar just un-retired a row whose vector was pruned on retirement
+          if (existing.status === 'retired' && row) {
+            setImmediate(() => generateEmbedding(row.id).catch(() => {}))
+          }
         } else {
           newCount++
-          if (row && row.registered_at === row.updated_at) {
+          if (row && (row.registered_at === row.updated_at || row.approval_reason === 'bazaar-relisted')) {
             setImmediate(() => generateEmbedding(row.id).catch(() => {}))
           }
         }
@@ -170,7 +206,7 @@ export async function pollBazaar() {
         const resourceHint = item?.resource || JSON.stringify(item)?.substring(0, 200) || 'unknown'
         console.error(`[bazaar] Error normalizing item (resource: ${resourceHint}):`, err.message)
       }
-    }
+    }, { label: 'bazaar' })
 
     // Bug B fix: per-page summary line with accurate page-level counts
     if (pageErrorCount > 0 || pageNormalizedCount > 0) {
@@ -193,7 +229,7 @@ export async function pollBazaar() {
     setSyncState().run('bazaar_offset', '0')
     setSyncState().run('bazaar_last_full_pass', new Date().toISOString())
     const pass = completePass(db, total)
-    console.log(`[bazaar] Completed full catalog pass ${pass.passId}: upstream_total=${pass.upstreamTotal} seen=${pass.seen} complete=${pass.complete} marked_missing=${pass.markedMissing} retired=${pass.retired}, resetting offset to 0`)
+    console.log(`[bazaar] Completed full catalog pass ${pass.passId}: upstream_total=${pass.upstreamTotal} seen=${pass.seen} complete=${pass.complete} marked_missing=${pass.markedMissing} retired=${pass.retired}${pass.vecDeleted ? ` vec_deleted=${pass.vecDeleted}` : ''}, resetting offset to 0`)
   }
 
   const totalProcessed = newCount + updatedCount + errorCount
@@ -203,6 +239,6 @@ export async function pollBazaar() {
     console.error(`[bazaar] ALERT: >50% of Bazaar items failed to normalize (${errorCount}/${totalProcessed}). API format may have changed!`)
   }
 
-  console.log(`[bazaar] Synced ${newCount + updatedCount} services from Bazaar (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''}) upstream_total=${total ?? 'unknown'}`)
+  console.log(`[bazaar] Synced ${newCount + updatedCount} services from Bazaar (${newCount} new, ${updatedCount} updated${suppressedCount > 0 ? `, ${suppressedCount} suppressed` : ''}${errorCount > 0 ? `, ${errorCount} errors` : ''}) upstream_total=${total ?? 'unknown'}`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }

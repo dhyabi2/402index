@@ -6,7 +6,7 @@
 // flows live in admin.js. The file name leads with "domain-verification" but
 // the surface extends to the verified-provider self-service edit endpoints.
 import { Router } from 'express'
-import { initiateClaim, verifyClaim, editService, revokeClaim, deleteService, bulkDeleteServices } from '../../services/domain-verify.js'
+import { initiateClaim, verifyClaim, initiateRotation, verifyRotation, editService, revokeClaim, deleteService, bulkDeleteServices } from '../../services/domain-verify.js'
 
 const router = Router()
 
@@ -35,6 +35,36 @@ router.post('/claim/verify', async (req, res) => {
     return res.status(result.status).json(result.data)
   } catch (err) {
     console.error('[claim/verify] Error:', err.message)
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// POST /api/v1/claim/rotate — Start zero-downtime token rotation for a verified domain
+router.post('/claim/rotate', (req, res) => {
+  try {
+    const { domain } = req.body || {}
+    const result = initiateRotation(domain)
+    if (result.error) {
+      return res.status(result.status).json({ error: result.error })
+    }
+    return res.status(result.status).json(result.data)
+  } catch (err) {
+    console.error('[claim/rotate] Error:', err.message)
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// POST /api/v1/claim/rotate/verify — Confirm pending token rotation via .well-known
+router.post('/claim/rotate/verify', async (req, res) => {
+  try {
+    const { domain } = req.body || {}
+    const result = await verifyRotation(domain)
+    if (result.error) {
+      return res.status(result.status).json({ error: result.error })
+    }
+    return res.status(result.status).json(result.data)
+  } catch (err) {
+    console.error('[claim/rotate/verify] Error:', err.message)
     return res.status(500).json({ error: 'Internal server error' })
   }
 })

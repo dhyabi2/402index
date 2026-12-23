@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { randomUUID, randomBytes, createHash } from 'crypto'
 import { mcpAllTime } from '../../services/query-log-rollup.js'
-import db from '../../db.js'
+import db, { suppressBazaarUrl, unsuppressBazaarUrl, deleteVecEmbedding } from '../../db.js'
 import { extractHostname } from '../../services/url-normalize.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
@@ -34,8 +34,16 @@ const searchServices = () => stmt('searchServices', `
 `)
 
 const deleteServiceTxn = db.transaction((id) => {
+  const svc = db.prepare('SELECT url FROM services WHERE id = ?').get(id)
+  if (!svc) return { changes: 0, url: null }
   db.prepare('DELETE FROM health_checks WHERE service_id = ?').run(id)
-  return db.prepare('DELETE FROM services WHERE id = ?').run(id)
+  db.prepare('DELETE FROM service_embeddings WHERE service_id = ?').run(id)
+  deleteVecEmbedding(id)
+  const result = db.prepare('DELETE FROM services WHERE id = ?').run(id)
+  if (result.changes > 0 && svc.url) {
+    suppressBazaarUrl(svc.url, 'admin-deleted')
+  }
+  return { changes: result.changes, url: svc.url }
 })
 
 const approveService = () => stmt('approveService', `
@@ -74,7 +82,7 @@ router.delete('/admin/services/:id', (req, res) => {
     if (result.changes === 0) {
       return res.status(404).json({ error: 'No service with that ID' })
     }
-    res.json({ deleted: true, id: req.params.id })
+    res.json({ deleted: true, id: req.params.id, suppressed: Boolean(result.url) })
   } catch (err) {
     console.error('[admin] Delete failed:', err.message)
     res.status(500).json({ error: 'Failed to delete service' })
@@ -94,6 +102,7 @@ router.post('/admin/reject/:id', (req, res) => {
   if (result.changes === 0) {
     return res.status(404).json({ error: 'No pending service with that ID' })
   }
+  deleteVecEmbedding(req.params.id)
   res.json({ message: 'Service rejected', id: req.params.id })
 })
 
@@ -106,6 +115,8 @@ router.post('/admin/services/:id/restore', (req, res) => {
   db.prepare(
     "UPDATE services SET provider_deleted = 0, deleted_at = NULL, updated_at = datetime('now') WHERE id = ?"
   ).run(req.params.id)
+  unsuppressBazaarUrl(service.url)
+  setImmediate(() => generateEmbedding(req.params.id).catch(() => {}))
   console.log(`[admin/restore] RESTORED: service=${req.params.id} name=${service.name}`)
   res.json({ restored: true, id: req.params.id, name: service.name })
 })

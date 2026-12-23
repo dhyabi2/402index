@@ -112,6 +112,7 @@ export function verifyPage() {
             <tr><td><code>price_sats</code></td><td>integer</td><td>Non-negative integer</td></tr>
             <tr><td><code>payment_asset</code></td><td>string</td><td>Max 50 characters (e.g. BTC, USDC)</td></tr>
             <tr><td><code>payment_network</code></td><td>string</td><td>Max 50 characters (e.g. Lightning, Base)</td></tr>
+            <tr><td><code>http_method</code></td><td>string</td><td><code>GET</code>, <code>POST</code>, <code>PUT</code>, or <code>DELETE</code></td></tr>
           </tbody>
         </table>
 
@@ -145,7 +146,7 @@ export function verifyPage() {
 
         <h2>7. Revoke access</h2>
         <p>
-          If your token is compromised or you want to rotate credentials, revoke it:
+          If a token leaks, revoke it immediately:
         </p>
         <pre>curl -X POST https://402index.io/api/v1/claim/revoke \\
   -H 'Content-Type: application/json' \\
@@ -154,8 +155,8 @@ export function verifyPage() {
   "verification_token": "a1b2c3d4e5f6..."
 }'</pre>
         <p>
-          This invalidates the token immediately. To regain access, start the claim flow
-          again from step 2. You'll receive a new token and hash, and will need to update your verification file.
+          Revoking drops the token right away. Start again from step 2 to claim a new token.
+          For a lost token or routine rotation without downtime, use step 8 instead.
         </p>
 
         <h2>Multi-Protocol Endpoints</h2>
@@ -170,12 +171,51 @@ export function verifyPage() {
           payment challenge headers for each protocol it supports.
         </p>
 
-        <h2>8. Lost your token?</h2>
+        <h2>8. Lost your token? Rotate it yourself</h2>
         <p>
-          If you've lost your verification token and can't revoke it yourself, email
-          <a href="mailto:hello@402index.io">hello@402index.io</a> with your domain name and
-          we'll initiate a reset. You'll need to re-verify by updating your
-          <code>.well-known/402index-verify.txt</code> file with the new hash.
+          You can replace a lost or stale token without downtime or an email reset. Your current
+          token and verified badge stay active until you confirm the new hash at
+          <code>/.well-known/402index-verify.txt</code>.
+        </p>
+
+        <h3>Step A: Request a new token</h3>
+        <pre>curl -X POST https://402index.io/api/v1/claim/rotate \\
+  -H 'Content-Type: application/json' \\
+  -d '{"domain": "api.example.com"}'</pre>
+        <p><strong>Response:</strong></p>
+        <pre>{
+  "domain": "api.example.com",
+  "verification_token": "f6e5d4c3b2a1...  (64 hex characters)",
+  "verification_hash": "9f86d081884c7d65...  (SHA-256 of the new token)",
+  "verification_url": "https://api.example.com/.well-known/402index-verify.txt",
+  "expires_at": "2026-12-12 19:00:00",
+  "instructions": "Replace the file at the URL above with only this hash: 9f86d081..., then call POST /api/v1/claim/rotate/verify. Your existing verification stays active until confirmed."
+}</pre>
+        <p>
+          Save the new <code>verification_token</code>. The rotation window expires after 72 hours.
+        </p>
+
+        <h3>Step B: Update your verification file</h3>
+        <p>
+          Replace <code>https://api.example.com/.well-known/402index-verify.txt</code> with
+          <strong>only</strong> the new <code>verification_hash</code> (the SHA-256 hash, never the raw token).
+        </p>
+
+        <h3>Step C: Confirm the rotation</h3>
+        <pre>curl -X POST https://402index.io/api/v1/claim/rotate/verify \\
+  -H 'Content-Type: application/json' \\
+  -d '{"domain": "api.example.com"}'</pre>
+        <p><strong>Response:</strong></p>
+        <pre>{
+  "domain": "api.example.com",
+  "status": "verified",
+  "rotated": true,
+  "services_count": 12
+}</pre>
+        <p>
+          Once confirmed, the new token takes over immediately and the old token stops working.
+          If you cannot serve <code>/.well-known/402index-verify.txt</code>, email
+          <a href="mailto:hello@402index.io">hello@402index.io</a> with your domain name.
         </p>
 
         <p style="margin-top:32px">

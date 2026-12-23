@@ -101,6 +101,12 @@ describe('OpenAPI spec — other endpoints', async () => {
     assert.ok(path?.get)
   })
 
+  it('documents http_method on PATCH /api/v1/services/{id}', () => {
+    const props = openapiSpec.paths['/api/v1/services/{id}']?.patch?.requestBody?.content?.['application/json']?.schema?.properties
+    assert.ok(props?.http_method, 'PATCH /api/v1/services/{id} should document http_method')
+    assert.deepEqual(props.http_method.enum, ['GET', 'POST', 'PUT', 'DELETE'])
+  })
+
   it('has /api/v1/health with GET', () => {
     assert.ok(openapiSpec.paths['/api/v1/health']?.get)
   })
@@ -135,6 +141,15 @@ describe('OpenAPI spec — other endpoints', async () => {
     const path = openapiSpec.paths['/api/v1/webhooks/{id}']
     assert.ok(path?.get)
     assert.ok(path?.delete)
+  })
+
+  it('has /api/v1/claim/rotate and /api/v1/claim/rotate/verify with POST', () => {
+    const rotate = openapiSpec.paths['/api/v1/claim/rotate']
+    const verify = openapiSpec.paths['/api/v1/claim/rotate/verify']
+    assert.ok(rotate?.post)
+    assert.ok(rotate.post.responses['200'])
+    assert.ok(verify?.post)
+    assert.ok(verify.post.responses['200'])
   })
 })
 

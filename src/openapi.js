@@ -123,6 +123,7 @@ export const openapiSpec = {
               price_sats: { type: 'integer' },
               payment_asset: { type: 'string' },
               payment_network: { type: 'string' },
+              http_method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'DELETE'], description: 'HTTP method that triggers the paywall' },
             },
           } } },
         },
@@ -131,7 +132,7 @@ export const openapiSpec = {
             description: 'Service updated',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/Service' } } },
           },
-          '400': { description: 'Missing domain/token, no valid fields, or field exceeds max length' },
+          '400': { description: 'Missing domain/token, no valid fields, field exceeds max length, or invalid price/http_method' },
           '403': { description: 'Invalid token, unverified domain, or domain mismatch' },
           '404': { description: 'Service not found' },
         },
@@ -219,14 +220,29 @@ export const openapiSpec = {
               type: 'object',
               properties: {
                 status: { type: 'string', enum: ['ok'] },
-                total_endpoints: { type: 'integer' },
-                distinct_services: { type: 'integer' },
-                distinct_providers: { type: 'integer' },
+                total_endpoints: { type: ['integer', 'null'] },
+                distinct_services: { type: ['integer', 'null'] },
+                distinct_providers_raw: { type: ['integer', 'null'] },
+                distinct_providers: { type: ['integer', 'null'] },
+                excluded_templates: { type: ['integer', 'null'] },
+                excluded_demos: { type: ['integer', 'null'] },
+                excluded_quarantined: { type: ['integer', 'null'] },
+                excluded_retired: { type: ['integer', 'null'] },
+                bazaar: {
+                  type: 'object',
+                  properties: {
+                    upstream_total: { type: ['integer', 'null'] },
+                    upstream_missing: { type: ['integer', 'null'] },
+                    last_complete_pass: { type: ['integer', 'null'] },
+                    last_complete_pass_at: { type: ['string', 'null'] },
+                  },
+                },
                 by_protocol: { type: 'object', additionalProperties: {
                   type: 'object',
                   properties: {
                     endpoints: { type: 'integer' },
                     services: { type: 'integer' },
+                    providers_raw: { type: 'integer' },
                     providers: { type: 'integer' },
                   },
                 } },
@@ -237,6 +253,23 @@ export const openapiSpec = {
                 last_l402apps_sync: { type: ['string', 'null'] },
                 last_mpp_sync: { type: ['string', 'null'] },
                 last_health_check_run: { type: ['string', 'null'] },
+                vec_available: { type: 'boolean' },
+                vec_embeddings: { type: ['integer', 'null'] },
+                vec_indexed: { type: ['integer', 'null'] },
+                stats_computed_at: { type: ['string', 'null'], format: 'date-time' },
+                embedding_queue_depth: { type: 'integer' },
+                embedding_circuit: { type: 'string', enum: ['closed', 'open', 'half-open'] },
+                embedding_circuit_failures: { type: 'integer' },
+                embedding_circuit_opened_at: { type: ['string', 'null'], format: 'date-time' },
+                embedding_half_open_trial: { type: 'boolean' },
+                query_embedding_cache: {
+                  type: 'object',
+                  properties: {
+                    size: { type: 'integer' },
+                    hits: { type: 'integer' },
+                    misses: { type: 'integer' },
+                  },
+                },
               },
             } } },
           },
@@ -282,9 +315,27 @@ export const openapiSpec = {
               type: 'object',
               properties: {
                 error: { type: 'string' },
+                message: { type: 'string' },
                 invoice: { type: 'string' },
                 macaroon: { type: 'string' },
+                payment_hash: { type: 'string' },
                 price_sats: { type: 'integer' },
+                duration_hours: { type: 'integer' },
+              },
+            } } },
+          },
+          '503': {
+            description: 'L402 payment gateway unavailable. The upstream Lightning payment rail cannot issue an invoice.',
+            headers: {
+              'Retry-After': { schema: { type: 'string' }, description: 'Seconds to wait before retrying (default 3600)' },
+            },
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                error: { type: 'string' },
+                reason: { type: 'string', enum: ['l402_gateway_unavailable'] },
+                message: { type: 'string' },
+                retry_after: { type: 'integer' },
               },
             } } },
           },
@@ -402,6 +453,9 @@ export const openapiSpec = {
         summary: 'Ecosystem gap analysis',
         operationId: 'listOpportunities',
         tags: ['Discovery'],
+        parameters: [
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402'] }, description: 'Filter opportunities by protocol' },
+        ],
         responses: {
           '200': {
             description: 'Identified gaps in protocol and category coverage',
@@ -410,6 +464,18 @@ export const openapiSpec = {
               properties: {
                 opportunities: { type: 'array', items: { $ref: '#/components/schemas/Opportunity' } },
                 total: { type: 'integer' },
+              },
+            } } },
+          },
+          '503': {
+            description: 'Opportunities cache is warming up; retry shortly.',
+            headers: {
+              'Retry-After': { schema: { type: 'string' }, description: 'Seconds to wait before retrying (30)' },
+            },
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                error: { type: 'string' },
               },
             } } },
           },
@@ -640,6 +706,81 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/claim/rotate': {
+      post: {
+        summary: 'Start zero-downtime token rotation for a verified domain',
+        operationId: 'rotateDomainClaimToken',
+        tags: ['Domain Verification'],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['domain'],
+            properties: {
+              domain: { type: 'string', description: 'Verified hostname to rotate (e.g. "api.example.com").' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Pending rotation created. Existing token stays active until confirmed via /claim/rotate/verify.',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                domain: { type: 'string' },
+                verification_token: { type: 'string', description: 'New 64-char hex token (256 bits)' },
+                verification_hash: { type: 'string', description: 'SHA-256 of the new token to place at /.well-known/402index-verify.txt' },
+                verification_url: { type: 'string' },
+                expires_at: { type: 'string', description: '72-hour expiry (SQLite datetime format)' },
+                instructions: { type: 'string' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid domain format' },
+          '404': { description: 'No claim found for this domain' },
+          '409': { description: 'Domain is not verified' },
+          '429': { description: 'Rate limited (10 requests per hour per IP)' },
+        },
+      },
+    },
+
+    '/api/v1/claim/rotate/verify': {
+      post: {
+        summary: 'Confirm a pending domain token rotation via .well-known',
+        operationId: 'verifyDomainClaimRotation',
+        tags: ['Domain Verification'],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['domain'],
+            properties: {
+              domain: { type: 'string', description: 'Domain with a pending token rotation' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Token rotated; old token invalidated and new token active',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                domain: { type: 'string' },
+                status: { type: 'string', enum: ['verified'] },
+                rotated: { type: 'boolean' },
+                services_count: { type: 'integer', description: 'Number of active services under this domain' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid domain format' },
+          '404': { description: 'No verified claim or no pending rotation for this domain' },
+          '410': { description: 'Rotation request expired (72-hour window). Call POST /api/v1/claim/rotate again.' },
+          '422': { description: 'Verification failed (hash mismatch, redirect, unreachable, SSRF blocked, or response too large)' },
+          '429': { description: 'Rate limited (10 requests per hour per IP)' },
+        },
+      },
+    },
+
   },
 
   components: {
@@ -691,16 +832,33 @@ export const openapiSpec = {
       DailySnapshot: {
         type: 'object',
         properties: {
+          id: { type: 'integer' },
           snapshot_date: { type: 'string', format: 'date' },
           total_endpoints: { type: 'integer' },
+          verified_endpoints: { type: 'integer' },
+          total_providers: { type: 'integer' },
+          verified_providers: { type: 'integer' },
           healthy_endpoints: { type: 'integer' },
           degraded_endpoints: { type: 'integer' },
           down_endpoints: { type: 'integer' },
-          l402_count: { type: 'integer' },
-          x402_count: { type: 'integer' },
-          mpp_count: { type: 'integer' },
-          avg_latency_ms: { type: ['number', 'null'] },
-          avg_uptime: { type: ['number', 'null'] },
+          l402_endpoints: { type: 'integer' },
+          l402_verified: { type: 'integer' },
+          l402_healthy: { type: 'integer' },
+          l402_providers: { type: 'integer' },
+          x402_endpoints: { type: 'integer' },
+          x402_verified: { type: 'integer' },
+          x402_healthy: { type: 'integer' },
+          x402_providers: { type: 'integer' },
+          mpp_endpoints: { type: 'integer' },
+          mpp_verified: { type: 'integer' },
+          mpp_healthy: { type: 'integer' },
+          mpp_providers: { type: 'integer' },
+          avg_reliability_score: { type: ['number', 'null'] },
+          median_latency_ms: { type: ['integer', 'null'] },
+          p90_latency_ms: { type: ['integer', 'null'] },
+          categories_json: { type: ['string', 'null'], description: 'JSON-encoded object mapping category names to per-protocol healthy endpoint counts' },
+          top_providers_json: { type: ['string', 'null'], description: 'JSON-encoded array of top providers ranked by average reliability' },
+          created_at: { type: 'string' },
         },
       },
       Category: {
@@ -724,11 +882,20 @@ export const openapiSpec = {
       Opportunity: {
         type: 'object',
         properties: {
-          type: { type: 'string' },
-          category: { type: ['string', 'null'] },
-          protocol: { type: ['string', 'null'] },
-          message: { type: 'string' },
-          severity: { type: 'string' },
+          type: { type: 'string', enum: ['gap', 'protocol_gap', 'single_provider', 'failing'] },
+          category: { type: 'string' },
+          total_endpoints: { type: 'integer' },
+          healthy_endpoints: { type: 'integer' },
+          protocol_coverage: {
+            type: 'object',
+            properties: {
+              L402: { type: 'integer' },
+              x402: { type: 'integer' },
+            },
+          },
+          provider_count: { type: 'integer' },
+          providers: { type: 'array', items: { type: 'string' } },
+          suggestion: { type: 'string' },
         },
       },
     },

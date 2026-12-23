@@ -9,8 +9,9 @@ import { pollMppscan } from './aggregators/mppscan.js'
 import { runHealthChecks } from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
-import db from './db.js'
+import db, { runPaymentBackfill, pruneAll } from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
+import { runJob } from './util/diag.js'
 
 let healthCheckRunning = false
 let lastSnapshotDate = null
@@ -40,42 +41,107 @@ export function refreshDerivedState({ featured = loadFeatured, classify = classi
   }
 }
 
+/**
+ * Coalesce derived-state refreshes. Each aggregator used to call refreshDerivedState()
+ * as soon as its poll finished, so a boot ran classification six times back to back and
+ * every hour ran it three times, each one a synchronous pass over the whole services
+ * table that blocked HTTP. Now a finished poll only asks for a refresh: one runs
+ * DERIVED_REFRESH_DELAY_MS later (so polls finishing together share it), and runs are
+ * at least DERIVED_REFRESH_MIN_INTERVAL_MS apart.
+ */
+const DERIVED_REFRESH_DELAY_MS = parseInt(process.env.DERIVED_REFRESH_DELAY_MS) || 30_000
+const DERIVED_REFRESH_MIN_INTERVAL_MS = parseInt(process.env.DERIVED_REFRESH_MIN_INTERVAL_MS) || 15 * 60_000
+let derivedRefreshTimer = null
+let lastDerivedRefreshAt = 0
+
+export function scheduleDerivedRefresh({ refresh = refreshDerivedState, now = Date.now,
+  delayMs = DERIVED_REFRESH_DELAY_MS, minIntervalMs = DERIVED_REFRESH_MIN_INTERVAL_MS } = {}) {
+  if (derivedRefreshTimer) return false // one already pending; this poll's changes ride along
+  const wait = Math.max(delayMs, lastDerivedRefreshAt + minIntervalMs - now())
+  derivedRefreshTimer = setTimeout(() => {
+    derivedRefreshTimer = null
+    lastDerivedRefreshAt = now()
+    runJob('derived-refresh', refresh)
+  }, wait)
+  derivedRefreshTimer.unref?.()
+  return true
+}
+
+/** Test-only: forget pending and past refreshes. */
+export function resetDerivedRefresh() {
+  if (derivedRefreshTimer) clearTimeout(derivedRefreshTimer)
+  derivedRefreshTimer = null
+  lastDerivedRefreshAt = 0
+}
+
+/**
+ * In-flight guard for scheduled jobs. setInterval does not wait for the previous run, so a
+ * Bazaar pass longer than its interval used to start a second one on top of it. A tick that
+ * finds its job still running is skipped, logged and recorded in scheduler_events.
+ *
+ * @returns {Promise} the job's result, or `{ skipped: true }` when the previous run is active.
+ */
+const runningJobs = new Set()
+
+export function runExclusive(name, fn) {
+  if (runningJobs.has(name)) {
+    console.warn(`[scheduler] ${name} skipped: previous run still in progress`)
+    recordSchedulerEvent(db, { job: name, event: 'skipped', reason: 'previous-run-active' })
+    return Promise.resolve({ skipped: true })
+  }
+  runningJobs.add(name)
+  return asPromise(() => runJob(name, fn)).finally(() => runningJobs.delete(name))
+}
+
+/** runJob returns fn's value as is when [diag] is off, so a sync job gives a non-promise. */
+function asPromise(call) {
+  try {
+    return Promise.resolve(call())
+  } catch (err) {
+    return Promise.reject(err)
+  }
+}
+
+export function isJobRunning(name) {
+  return runningJobs.has(name)
+}
+
 function runPolls() {
   return Promise.all([
-    pollBazaar().catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
-    pollSatring().catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
+    runExclusive('poll.bazaar', pollBazaar).catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
+    runExclusive('poll.satring', pollSatring).catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
   ])
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] Bazaar/Satring cycle failed:', err.message))
 }
 
 function runL402AppsPoll() {
-  return pollL402Apps()
-    .then(() => refreshDerivedState())
+  return runExclusive('poll.l402apps', pollL402Apps)
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402apps poll failed:', err.message))
 }
 
 function runSpongePoll() {
-  return pollSponge()
-    .then(() => refreshDerivedState())
+  return runExclusive('poll.sponge', pollSponge)
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
 function runL402DirectoryPoll() {
-  return pollL402Directory()
-    .then(() => refreshDerivedState())
+  return runExclusive('poll.l402directory', pollL402Directory)
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
 
 function runMPPPoll() {
-  return pollMPP()
-    .then(() => refreshDerivedState())
+  return runExclusive('poll.mpp', pollMPP)
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPP poll failed:', err.message))
 }
 
 function runMppscanPoll() {
-  return pollMppscan()
-    .then(() => refreshDerivedState())
+  return runExclusive('poll.mppscan', pollMppscan)
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
 
@@ -86,8 +152,8 @@ function runHealthCheckGuarded() {
     return
   }
   healthCheckRunning = true
-  runHealthChecks()
-    .then(() => runDailySnapshot())
+  runJob('health.sweep', runHealthChecks)
+    .then(() => runJob('daily-snapshot', runDailySnapshot))
     .catch(err => console.error('[scheduler] Health check failed:', err.message))
     .finally(() => { healthCheckRunning = false })
 }
@@ -106,8 +172,7 @@ function runDailySnapshot() {
 
 /** Call once after the HTTP server is listening. */
 export function startScheduler() {
-  loadListings()
-  loadFeatured()
+  runJob('boot.listings', () => { loadListings(); loadFeatured() })
   runPolls()
   runL402AppsPoll()
   runSpongePoll()
@@ -136,6 +201,23 @@ export function startScheduler() {
   // MPPscan: daily poll (unannounced API, avoid hammering)
   const mppscanInterval = parseInt(process.env.MPPSCAN_POLL_INTERVAL_MS) || 86400000
   setInterval(runMppscanPoll, mppscanInterval)
+
+  // Payment-field backfill (src/db.js): used to run before listen on every boot (350s on
+  // 2026-12-01). Now it runs after listen, in rowid chunks, and only until it has completed
+  // once for the current version (afterwards this is one sync_state lookup).
+  setTimeout(() => {
+    runJob('boot.payment-backfill', () => runPaymentBackfill())
+      .catch(err => console.warn(`[db] Payment backfill note: ${err.message}`))
+  }, 120_000).unref?.()
+
+  // Boot prune (src/db.js pruneAll): used to run at import, before listen (287s on 2026-12-01,
+  // an unindexed scan for purgeSoftDeleted). Nothing it deletes is needed to serve requests, so
+  // it now runs once shortly after listen; the hourly prune in db.js is unchanged.
+  const bootPruneDelay = parseInt(process.env.BOOT_PRUNE_DELAY_MS) || 60_000
+  setTimeout(() => {
+    asPromise(() => runJob('db.prune-boot', () => pruneAll({ boot: true })))
+      .catch(err => console.warn(`[db] Boot prune failed: ${err.message}`))
+  }, bootPruneDelay).unref?.()
 
   // Delay health checks 30s to let polls finish first
   setTimeout(runHealthCheckGuarded, 30000)

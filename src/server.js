@@ -10,6 +10,9 @@ import apiRoutes from './routes/api.js'
 import pageRoutes from './routes/pages.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
+import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
+import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
+import { startStatsCaches } from './services/stats-cache.js'
 
 const app = express()
 const PORT = process.env.PORT || 3402
@@ -17,6 +20,10 @@ const PORT = process.env.PORT || 3402
 if (process.env.NODE_ENV !== 'production') {
   console.warn('[server] WARNING: NODE_ENV is not "production" (current: %s)', process.env.NODE_ENV || 'undefined')
 }
+
+// Event-loop diagnostics (DIAG_ENABLED=1): request context for slow-SQL lines + slow-request timing.
+// First middleware so the timing covers the whole chain. Not registered at all when off.
+if (diagConfig.enabled) app.use(diagHttpMiddleware)
 
 app.use(helmet({
   contentSecurityPolicy: {
@@ -33,6 +40,12 @@ app.use(helmet({
     }
   }
 }))
+// Drop requests whose client already hung up. While the event loop is saturated, the
+// Railway edge gives up after 15-300s, but Node still parsed and fully served every queued
+// request afterwards: on 2026-11-30/12-01 the app logged 200s that the edge recorded as 499,
+// spending the loop on answers nobody would read and so never catching up.
+app.use(dropAbandonedRequests)
+
 app.use(express.static('public'))
 
 // Trust proxy in production (Railway, Fly.io)
@@ -118,12 +131,16 @@ export { app }
 const isDirectRun = process.argv[1] === fileURLToPath(import.meta.url)
 if (isDirectRun) {
   installProcessGuards()
+  startDiagnostics()
   const server = app.listen(PORT, () => {
     console.log(`[server] 402index listening on port ${PORT}`)
     if (!process.env.DIGEST_API_KEY) {
       console.log('[server] DIGEST_API_KEY not set — /api/v1/digest endpoint disabled')
     }
     startScheduler()
+    // Homepage, /stats, /opportunities, categories and /api/v1/health stats: computed in the
+    // background from a few seconds after listen, never in the request path.
+    startStatsCaches()
   })
 
   process.on('SIGTERM', () => shutdown(server, 'SIGTERM'))

@@ -7,6 +7,7 @@ import { homePage } from '../src/views/home.js'
 import { detailPage } from '../src/views/detail.js'
 import { adminPage } from '../src/views/admin.js'
 import { opportunitiesPage } from '../src/views/opportunities.js'
+import { verifyPage } from '../src/views/verify.js'
 
 describe('layout', () => {
   it('renders valid HTML with title and content', () => {
@@ -365,5 +366,23 @@ describe('opportunitiesPage — XSS', () => {
     })
     assert.ok(!html.includes('<script>alert(1)</script>'), 'type fallback must be escaped')
     assert.ok(html.includes('&lt;script&gt;'), 'type should be entity-encoded')
+  })
+})
+
+describe('verifyPage', () => {
+  it('documents self-serve zero-downtime token rotation endpoints', () => {
+    const html = verifyPage()
+    assert.ok(html.includes('/api/v1/claim/rotate'), 'should document POST /api/v1/claim/rotate')
+    assert.ok(html.includes('/api/v1/claim/rotate/verify'), 'should document POST /api/v1/claim/rotate/verify')
+    assert.ok(html.includes('/.well-known/402index-verify.txt'), 'should mention .well-known file path')
+  })
+
+  it('documents http_method as an editable PATCH field on /verify and /api-docs', () => {
+    const verifyHtml = verifyPage()
+    assert.ok(verifyHtml.includes('<code>http_method</code>'), '/verify should list http_method in editable fields')
+
+    const docsHtml = apiDocsPage()
+    const patchSection = docsHtml.slice(docsHtml.indexOf('>PATCH<'))
+    assert.ok(patchSection.includes('<td>http_method</td>'), '/api-docs PATCH section should list http_method')
   })
 })

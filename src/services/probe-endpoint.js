@@ -4,11 +4,30 @@
  * protocol detection, and optional POST fallback.
  */
 
+import net from 'node:net'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 import { detectProtocol } from './detect-protocol.js'
 
 const PROBE_TIMEOUT_MS = 8000
 const MAX_BODY_SIZE = 65536
+
+// Node defaults autoSelectFamilyAttemptTimeout (Happy Eyeballs) to 250ms.
+// From EU West (no IPv6 egress -> immediate ENETUNREACH), dual-stack origins in
+// high-RTT regions (e.g. Australia ~260-300ms TCP RTT) have IPv4 aborted at 250ms
+// before falling over to unreachable IPv6 and throwing "fetch failed".
+export const DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS = 2000
+
+export function configureAutoSelectFamilyTimeout(
+  ms = parseInt(process.env.PROBE_AUTO_SELECT_FAMILY_TIMEOUT_MS, 10) || DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS
+) {
+  if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function' && Number.isFinite(ms) && ms > 0) {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(ms)
+    return ms
+  }
+  return null
+}
+
+configureAutoSelectFamilyTimeout()
 
 /**
  * @param {string} url
@@ -176,9 +195,9 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
     const wwwAuthenticate = result.headers.get('www-authenticate')
     const paymentRequired = result.headers.get('payment-required')
 
-    // Capture response body for x402 V1 parsing (only on GET with 402 and no payment-required header)
+    // Capture response body on HTTP 402 (for x402 V1 fallback when PAYMENT-REQUIRED is absent or non-standard, and for diagnostics)
     let responseBody = null
-    if (result.httpStatus === 402 && !paymentRequired && result.hasBody) {
+    if (result.httpStatus === 402 && result.hasBody) {
       try {
         responseBody = await result.text()
         if (responseBody.length > MAX_BODY_SIZE) responseBody = null
